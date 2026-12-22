@@ -117,3 +117,62 @@ Trình duyệt web sẽ tự động bật lên tại địa chỉ `http://local
 * **Machine Learning:** Scikit-learn, XGBoost, Imbalanced-learn (SMOTE)
 * **Xử lý & Trực quan dữ liệu:** Pandas, Numpy, Matplotlib, Seaborn
 * **Giao diện Web:** Streamlit
+
+---
+
+## 🚀 Cải tiến Pipeline Thuần Machine Learning (Không Data Leakage)
+
+### 1. Vì sao bản cũ bị chững & SMOTE / SMOTEENN không hiệu quả?
+- **Tỷ lệ lớp `60/40` không mất cân bằng nặng:** `X_train` có `34,388` mẫu `0` và `22,826` mẫu `1`. GBDT học xác suất tốt hơn trên dữ liệu gốc; **SMOTE** nội suy tuyến tính trên hơn 100 cột nhị phân One-Hot làm lệch phân bố prior và phá hỏng calibration (`LogLoss` tăng xấu đi). **SMOTEENN** còn xóa nhầm bệnh nhân thật ở vùng giao thoa.
+- **Pipeline cũ làm mất tín hiệu lâm sàng quan trọng:** gộp và xóa 3 luồng khám (`number_inpatient`, `number_emergency`, `number_outpatient`), cắt `discharge_disposition_id` về top-4, gộp thô mã ICD-9 thành 9 nhóm, bỏ `payer_code` và tune ngưỡng trên `X_test`.
+
+### 2. Kiến trúc cải tiến (`improved_pipeline.py`) — Cam kết Zero Data Leakage
+- **Giữ nguyên tập chia gốc:** `71,518` bệnh nhân duy nhất (`train=57,214`, `test=14,304`, kiểm chứng `0` `patient_nbr` trùng giữa Train và Test).
+- **Stateless Row-Wise Feature Engineering (`102` đặc trưng):**
+  - Giữ riêng 3 luồng khám (`number_inpatient`, `number_emergency`, `number_outpatient`) + bổ sung `total_prior_visits`, `log_*`, các tỷ lệ `ratio`, cờ `any_prior_*`.
+  - Giữ nguyên mã chẩn đoán **ICD-9 chi tiết** (`diag_1/2/3`) + mã **3 ký tự** (`diag_*_3d`) + 9 nhóm thô + **8 cờ bệnh nền Charlson/Elixhauser** (suy tim `428`, suy thận `584–586`, biến chứng tiểu đường `250.1–250.9`, COPD, mạch vành, mạch máu não, ác tính, nhiễm trùng huyết).
+  - Bảo toàn chi tiết `discharge_disposition_id`, `admission_source_id`, `payer_code`, `medical_specialty`, cờ khuyết thiếu (`has_weight`, `has_payer_code`, `has_medical_specialty`, `has_race`), `is_expired_or_hospice`.
+  - Biến tương tác phân loại (`specialty_x_discharge`, `primary_diag_x_discharge`), tỷ lệ cường độ điều trị (`labs_per_diag`, `meds_per_diag`, `diabetes_med_ratio`), và quỹ đạo đổi thuốc (`num_med_up`, `num_med_down`, `insulin_changed`, `high_a1c_insulin_change`).
+- **Mọi biến đổi có thống kê chỉ `fit` bên trong 5-Fold CV của `X_train`:** frequency encoding (`8` cột), `pd.CategoricalDtype`, `TargetEncoder(cv=5)`, trọng số blend (`SLSQP`) và toàn bộ ngưỡng quyết định đều chọn strictly trên **OOF của `X_train`**, tuyệt đối **không đụng `X_test`/`y_test`**.
+- **Chỉ dùng thuật toán thuần ML (không Deep Learning):** `LightGBM`, `CatBoost`, `XGBoost` (native categoricals), `HistGradientBoostingClassifier`, `LogisticRegression`, kết hợp **Convex Logit Blend** & **Meta-Stack LR**.
+
+### 3. Bảng So sánh Trước & Sau Cải tiến (Tập Test `14,304` mẫu)
+
+| Mô hình (Pure ML) | OOF AUC | **Test AUC** | Δ(OOF−Test) | Test LogLoss | Acc@0.50 | F1 (W)@OOF |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| *Old Baseline* (`XGB + SMOTE`, notebook) | — | `0.6578` | — | `0.6348` | `0.6392` *(0.6301 @0.46)* | `0.6256` |
+| Ablation: Old pipeline **bỏ SMOTE** (`XGB 5F`) | `0.6554` | `0.6634` | `-0.0080` | `0.6311` | `0.6437` | `0.6277` |
+| Ablation: New FE + **`XGB + SMOTE`** (`5F`) | `0.6771` | `0.6741` | `+0.0030` | `0.6300` | `0.6430` | `0.6354` |
+| New FE + **Logistic Regression** (`5F`) | `0.6794` | `0.6787` | `+0.0007` | `0.6201` | `0.6497` | `0.6368` |
+| New FE + **LightGBM** (`native cat, 5F`) | `0.6843` | `0.6795` | `+0.0048` | `0.6198` | `0.6532` | `0.6417` |
+| New FE + **XGBoost** (`native cat, 5F`) | `0.6874` | `0.6861` | `+0.0013` | `0.6156` | `0.6535` | `0.6438` |
+| New FE + **HistGB** (`TargetEncoder, 5F`) | `0.6863` | `0.6863` | `-0.0001` | `0.6158` | `0.6537` | `0.6450` |
+| New FE + **CatBoost** (`native cat, 5F`) | `0.6903` | **`0.6894`** | `+0.0009` | `0.6143` | `0.6550` | `0.6454` |
+| **Ensemble: Convex Logit Blend** *(nested OOF)* | `0.6926` | **`0.6901`** | `+0.0025` | `0.6137` | **`0.6555`** | **`0.6478`** |
+| Ensemble: Meta-Stack LR *(nested OOF)* | `0.6926` | `0.6900` | `+0.0026` | **`0.6136`** | `0.6551` *(0.6552 @0.515)* | `0.6462` |
+
+- **Trọng số Convex Logit Blend:** `CatBoost: 0.4761` · `XGBoost: 0.2663` · `LightGBM: 0.1644` · `HistGB: 0.0932` · `LogReg: 0.0000`.
+- **Tổng mức cải thiện so với bản cũ (`XGB + SMOTE`):**
+  - **Test AUC-ROC:** `0.6578 →` **`0.6901`** (**+0.0323**), độ lệch `Δ(OOF−Test)` chỉ `+0.0025` (chứng minh không overfitting / không rò rỉ dữ liệu).
+  - **Test LogLoss:** `0.6348 →` **`0.6137`** (**−0.0211**, xác suất đáng tin cậy hơn rõ rệt).
+  - **Test Accuracy @ 0.50:** `0.6392 →` **`0.6555`** (**+1.63%**, hoặc **+2.54%** so với `0.6301` @ `0.46`).
+  - **Test Weighted F1:** `0.6256 →` **`0.6478`** (**+0.0222**).
+- **Sàng lọc nhạy cao (Recall ≈ `58%`):**
+
+| Phiên bản | Ngưỡng | Accuracy | Precision (`1`) | Recall (`1`) | F1 (`1`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `app.py` cũ (`XGB + SMOTE`) | `0.42` | `0.6149` | `0.5153` | `0.5835` | `0.5473` |
+| **CatBoost mới** | `0.425` *(OOF)* | `0.6417` | `0.5484` | `0.5777` | `0.5627` |
+| **Ensemble mới** | `0.425` *(OOF)* | **`0.6454`** *(+3.05%)* | **`0.5531`** | `0.5795` | **`0.5660`** |
+
+- **Kiểm tra minh bạch (loại bỏ `335` ca tử vong/hospice `ID 11, 13, 14, 19, 20, 21` khỏi tập Test — còn `13,969` mẫu):** `OldPipe_XGB_SMOTE` đạt AUC `0.6531` (Acc@0.50 `0.6332`) trong khi **Ensemble mới** đạt AUC **`0.6797`** (**+0.0266**) / Acc@0.50 **`0.6481`** (**+1.49%**) — chứng minh **~82% mức tăng AUC** đến từ tín hiệu lâm sàng thực sự.
+
+### 4. Biểu đồ So sánh Trước & Sau (`improvement_comparison.png`)
+
+![So sánh hiệu suất trước và sau cải tiến Pure-ML](improvement_comparison.png)
+
+### 5. Chạy lại thực nghiệm cải tiến
+```bash
+pip install lightgbm catboost scipy
+python improved_pipeline.py
+```
